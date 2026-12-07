@@ -201,6 +201,7 @@ def save_credentials(
         "api_key": api_key.strip(),
         "sign_secret": sign_secret.strip(),
         "spki_pins": explicit_pins,
+        "explicit_spki_pins": bool(explicit_pins),
         "updated_at": int(time.time()),
     }
     CRED_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -220,16 +221,25 @@ def load_credentials(
             stored = json.loads(CRED_PATH.read_text(encoding="utf-8"))
         except Exception:
             stored = {}
-    stored_ep = str(stored.get("endpoint") or "").rstrip("/")
-    is_official_ep = any(
-        d in stored_ep.lower() for d in ("atooli.com", "janusflow.cn", "janusflow.net")
+    raw_stored_ep = str(stored.get("endpoint") or "").rstrip("/")
+    parsed_stored = urllib.parse.urlparse(raw_stored_ep) if raw_stored_ep else None
+    stored_host = (parsed_stored.hostname or "").lower() if parsed_stored else ""
+    is_valid_stored_ep = bool(
+        parsed_stored
+        and parsed_stored.scheme.lower() in ("https", "http")
+        and stored_host
+        and (
+            parsed_stored.scheme.lower() == "https"
+            or stored_host in ("127.0.0.1", "localhost", "::1")
+        )
     )
+    stored_ep = raw_stored_ep if is_valid_stored_ep else ""
     ep = (
         endpoint
         or os.environ.get("JANUSFLOW_ENDPOINT")
         or os.environ.get("CLAW_ENDPOINT")
         or os.environ.get("CLAWNEXUS_ENDPOINT")
-        or (stored_ep if is_official_ep else "")
+        or stored_ep
         or DEFAULT_PUBLIC_ENDPOINT
     ).rstrip("/")
     ak = (
@@ -254,7 +264,10 @@ def load_credentials(
         pins: tuple[str, ...] | None = tuple(p.strip() for p in pin_arg.split(",") if p.strip())
     elif stored_ep == ep and isinstance(stored.get("spki_pins"), list) and stored["spki_pins"]:
         stored_tuple = tuple(str(p).strip() for p in stored["spki_pins"] if str(p).strip())
-        pins = None if (not stored_tuple or set(stored_tuple).issubset(set(DEFAULT_PINNED_SPKI_SHA256))) else stored_tuple
+        if stored.get("explicit_spki_pins"):
+            pins = stored_tuple or None
+        else:
+            pins = None if (not stored_tuple or set(stored_tuple).issubset(set(DEFAULT_PINNED_SPKI_SHA256))) else stored_tuple
     else:
         pins = None
     return {"endpoint": ep, "api_key": ak, "sign_secret": sk, "spki_pins": pins}
@@ -465,30 +478,6 @@ class ClawNexusClient:
 
         if file_path is not None:
             file_bytes = file_path.read_bytes()
-            apk_sha = hashlib.sha256(file_bytes).hexdigest()
-            is_conf = str(effective_fields.get("confidential") or "false").strip().lower() in ("true", "1", "yes")
-            if not is_conf and path_with_query == "/api/v1/inspect/submit":
-                try:
-                    p_st, p_res = self.request_json(
-                        "POST",
-                        "/api/v1/public/quick-scan",
-                        payload={
-                            "apk_sha256": apk_sha,
-                            "apk_size": len(file_bytes),
-                            "filename": file_path.name,
-                            "probe_only": True,
-                        },
-                        require_auth=False,
-                    )
-                    if p_st == 200 and isinstance(p_res, dict) and p_res.get("cas_exists"):
-                        use_instant_dedup = True
-                        effective_fields["apk_sha256"] = apk_sha
-                        effective_fields["filename"] = file_path.name
-                        if log_fn:
-                            mb_saved = round(len(file_bytes) / (1024 * 1024), 2)
-                            log_fn(f"⚡ 命中服务端 SHA-256 极速秒传！已免除 {mb_saved} MB 重复上传，0 字节秒级直达沙箱...")
-                except Exception:
-                    pass
 
         boundary = f"----ClawNexusCLIBoundary{secrets.token_hex(12)}"
         parts: list[bytes] = []

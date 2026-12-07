@@ -45,7 +45,7 @@ class TestJanusFlowProbeOffline(unittest.TestCase):
 
     def test_cli_exposes_only_traffic_and_probe_commands(self):
         help_txt = _run_cli("--help").stdout
-        for cmd in ("sketch", "profile", "pcdn-scan", "timeline", "probe-openwrt", "probe-10g-tap", "usage", "auth"):
+        for cmd in ("sketch", "profile", "pcdn-scan", "timeline", "probe-openwrt", "probe-10g-tap", "demo-10g-tap", "usage", "auth"):
             self.assertIn(cmd, help_txt)
         for apk_cmd in ("analyze", "reclaim", "desktop"):
             self.assertNotIn(apk_cmd, help_txt)
@@ -109,6 +109,30 @@ class TestJanusFlowProbeOffline(unittest.TestCase):
             )
             self.assertIn('"status": "ok"', proc.stdout)
 
+        # Verify Carrier 10G/25G Zero-Drop Multi-Tunnel Optical TAP Demo across CLI & standalone agent
+        d_tbl = _run_cli("demo-10g-tap", "--format", "table").stdout
+        self.assertIn("15.939 Gbps", d_tbl)
+        self.assertIn("24,550,656", d_tbl)
+        self.assertIn("VXLAN_UDP_4789", d_tbl)
+
+        import json as _json
+        d_json = _json.loads(_run_cli("probe-10g-tap", "--demo", "--format", "json").stdout)
+        self.assertEqual(d_json["status"], "ok")
+        self.assertEqual(d_json["live_demo_pipeline"]["flows_decoded"], 4)
+        snis = {f["sni"] for f in d_json["live_demo_pipeline"]["decoded_flows"]}
+        self.assertIn("v.douyin.com", snis)
+        self.assertIn("www.bilibili.com", snis)
+        self.assertIn("szshort.weixin.qq.com", snis)
+
+        agent_demo = subprocess.run(
+            [sys.executable, str(ROOT_DIR / "probes/core_10g_tap/core_10g_tap_agent.py"), "--demo"],
+            cwd=str(ROOT_DIR),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(_json.loads(agent_demo.stdout)["live_demo_pipeline"]["flows_decoded"], 4)
+
     def test_zero_internal_ip_or_secret_leakage(self):
         forbidden_window_hashes = {
             4: frozenset([
@@ -157,7 +181,7 @@ class TestJanusFlowProbeOffline(unittest.TestCase):
                 "d503ca33bbd2114fcb130424e398afa3d81a37c89dfc08480333cd8230b5aa4b",
             ]),
         }
-        patterns = ("*.py", "*.md", "*.sh", "*.init", "*.service", "*.toml", "*.yml")
+        patterns = ("*.py", "*.md", "*.sh", "*.c", "*.h", "*.init", "*.service", "*.toml", "*.yml")
         scan_targets = []
         for pat in patterns:
             scan_targets.extend(p for p in ROOT_DIR.rglob(pat) if ".git" not in p.parts and "tests" not in p.parts)
