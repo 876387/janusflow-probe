@@ -26,19 +26,38 @@ from typing import Any
 CRED_PATH = Path(os.path.expanduser("~/.clawnexus/credentials.json"))
 DEFAULT_PUBLIC_ENDPOINT = "https://www.atooli.com"
 
-# Default SPKI SHA-256 Pins for https://www.atooli.com:
+# Default SPKI SHA-256 Pins for https://janusflow.cn, https://www.atooli.com & dedicated edge:
 #   1. DigiCert Intermediate CA (Encryption Everywhere DV TLS CA - G2) — survives leaf cert rotation
 #   2. DigiCert Global Root G2 — root trust anchor SPKI
 #   3. www.atooli.com current leaf SPKI
-#   4. Dedicated edge endpoint leaf SPKI
-#   5. Dedicated edge root CA SPKI
+#   4. janusflow.cn & www.janusflow.cn current leaf SPKIs
+#   5. Dedicated edge endpoint leaf SPKI (115.238.66.118:58095)
+#   6. Dedicated edge root CA SPKI
 DEFAULT_PINNED_SPKI_SHA256: tuple[str, ...] = (
     "gxeKFFaZ2HFJIsTdTjEl6nVo3ckTCX+qzRMqb9Xoa1w=",
     "i7WTqTvh0OioIruIfFR4kMPnBqrS2rdiVPl/s2uC/CY=",
     "h3mQK/w8dMmMne2+T0gN9L5DAL5BrhfskqFXjK5oOSo=",
+    "JG9wzBEsopunj87PDexYg5imn4RYQbJcgCDRmjQBS0M=",
+    "Ykuf/OvowoSNpKXG5f47aOUNyAhmnV7zZJxo8Xsej1c=",
     "PHijXDkakE3X7ORsNTDl9Gu+Dp2i30HnJgbkZ5Y++3g=",
     "sRUaJLJf+ABzALUcKExGeCXTsJv0q3jjywUYeGtWmFs=",
 )
+
+EMBEDDED_EDGE_CA_PEM = """-----BEGIN CERTIFICATE-----
+MIICDTCCAZKgAwIBAgIUCv6y6VgUGYT8Daxw7BVGmEywwO0wCgYIKoZIzj0EAwIw
+NTEfMB0GA1UEAwwWQ2xhd05leHVzIEVkZ2UgUm9vdCBDQTESMBAGA1UECgwJQ2xh
+d05leHVzMB4XDTI2MTEwNTAzMjQxNloXDTM2MTEwMjAzMjQxNlowNTEfMB0GA1UE
+AwwWQ2xhd05leHVzIEVkZ2UgUm9vdCBDQTESMBAGA1UECgwJQ2xhd05leHVzMHYw
+EAYHKoZIzj0CAQYFK4EEACIDYgAEoGooWwMpOeSEZ6OmU2SeOww/YiARaMNMZRaX
+GYOhUcKhUpQgUQJDWwZuHe/sESOhIheeDdEQ4dqKGZtviTHVuzjaNoRVydGRAuqO
+Z/Uey483glKWDCYptW96pLvLphYLo2MwYTAdBgNVHQ4EFgQUyx5vTeVZsG5JoCR0
+TCY3LmB//CIwHwYDVR0jBBgwFoAUyx5vTeVZsG5JoCR0TCY3LmB//CIwDwYDVR0T
+AQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDaQAwZgIxAJFV
+t3qlo7y8Zfe0cOXjO6tG+3ySKQ+lXLphU/lZv9nWJpEI38pughrzKVtEdvpaRAIx
+AP/RcvcYbn6LODlyc86jjnNFS/+Q/3HYFRb/BDaKocsce6HSIqAueoBJQ37ch5Jv
+aw==
+-----END CERTIFICATE-----
+"""
 
 EMBEDDED_PUBLIC_CA_CHAIN_PEM = """-----BEGIN CERTIFICATE-----
 MIIEqjCCA5KgAwIBAgIQDeD/te5iy2EQn2CMnO1e0zANBgkqhkiG9w0BAQsFADBh
@@ -320,7 +339,7 @@ class ClawNexusClient:
             ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
         except Exception:
             pass
-        ctx.load_verify_locations(cadata=EMBEDDED_PUBLIC_CA_CHAIN_PEM)
+        ctx.load_verify_locations(cadata=EMBEDDED_PUBLIC_CA_CHAIN_PEM + "\n" + EMBEDDED_EDGE_CA_PEM)
         if self.ca_cert:
             ctx.load_verify_locations(cafile=self.ca_cert)
         return ctx
