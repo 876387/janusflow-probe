@@ -396,82 +396,206 @@ def _run_probe_capture_loop(
                 file=sys.stderr,
             )
 
+    import shlex as _shlex
+    import signal as _sig
+
+    stop_requested = False
+    active_pgid: List[Optional[int]] = [None]
+
+    def _on_stop_sig(signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        pg = active_pgid[0]
+        if pg is not None and os.name == "posix":
+            try:
+                os.killpg(pg, _sig.SIGINT)
+            except OSError:
+                pass
+
+    prev_term = _sig.signal(_sig.SIGTERM, _on_stop_sig)
+    prev_int = _sig.signal(_sig.SIGINT, _on_stop_sig)
+
+    def _read_avail_ram_mb() -> Optional[float]:
+        mem_p = Path("/proc/meminfo")
+        if not mem_p.exists():
+            return None
+        try:
+            vals: Dict[str, int] = {}
+            for ln in mem_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ps = ln.split()
+                if len(ps) >= 2 and ps[0].endswith(":") and ps[1].isdigit():
+                    vals[ps[0][:-1]] = int(ps[1])
+            if "MemAvailable" in vals:
+                return round(vals["MemAvailable"] / 1024.0, 2)
+            if "MemFree" in vals:
+                return round((vals["MemFree"] + vals.get("Buffers", 0) + vals.get("Cached", 0)) / 1024.0, 2)
+        except OSError:
+            pass
+        return None
+
+    def _set_child_oom_300() -> None:
+        try:
+            Path("/proc/self/oom_score_adj").write_text("300\n", encoding="utf-8")
+        except OSError:
+            pass
+
     cycle = 0
-    while True:
-        cycle += 1
-        with tempfile.TemporaryDirectory(prefix=f"jf_{probe_kind}_") as work_dir:
-            raw_pcap = Path(work_dir) / f"window_{cycle}.pcap"
-            fsk_path = Path(work_dir) / f"window_{cycle}.v2.fsk.jsonl.gz"
-            ring_kb = max(2048, int(ring_mb) * 1024)
-            cmd = [
-                tcpdump_bin,
-                "-i",
-                iface,
-                "-nn",
-                "-U",
-                "-B",
-                str(ring_kb),
-                "-s",
-                str(max(128, int(snaplen))),
-                "-G",
-                str(max(5, int(interval_sec))),
-                "-W",
-                "1",
-                "-w",
-                str(raw_pcap),
-            ]
-            if bpf_filter.strip():
-                cmd.extend(bpf_filter.strip().split())
+    try:
+        while not stop_requested:
+            cycle += 1
+            if probe_kind == "openwrt_edge":
+                avail_mb = _read_avail_ram_mb()
+                if avail_mb is not None and avail_mb < 16.0:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "low_ram_guard_backoff",
+                                "cycle": cycle,
+                                "available_ram_mb": avail_mb,
+                                "min_free_ram_mb": 16.0,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        file=sys.stderr,
+                    )
+                    if once:
+                        return 0
+                    for _ in range(20):
+                        if stop_requested:
+                            break
+                        time.sleep(0.25)
+                    continue
 
-            t_start = time.time()
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if not raw_pcap.exists() or raw_pcap.stat().st_size <= 24:
-                print(
-                    json.dumps(
-                        {
-                            "event": "probe_window_empty",
-                            "cycle": cycle,
-                            "iface": iface,
-                            "returncode": proc.returncode,
-                            "stderr": (proc.stderr or "").strip()[-240:],
-                        },
-                        ensure_ascii=False,
-                    ),
-                    file=sys.stderr,
-                )
+            with tempfile.TemporaryDirectory(prefix=f"jf_{probe_kind}_") as work_dir:
+                raw_pcap = Path(work_dir) / f"window_{cycle}.pcap"
+                fsk_path = Path(work_dir) / f"window_{cycle}.v2.fsk.jsonl.gz"
+                if probe_kind == "openwrt_edge":
+                    # Keep AF_PACKET ring bounded to 256 KiB by default on embedded 128MB/256MB OpenWrt routers
+                    # so kernel packet buffers never starve wpad/hostapd (Wi-Fi AP) or dnsmasq (DHCP/DNS).
+                    ring_kb = max(128, min(2048, int(ring_mb) * 1024)) if int(ring_mb) > 0 else 256
+                else:
+                    ring_kb = max(2048, int(ring_mb) * 1024)
+                win_sec = max(5, int(interval_sec))
+                cmd = [
+                    tcpdump_bin,
+                    "-i",
+                    iface,
+                    "-nn",
+                    "-U",
+                    "-B",
+                    str(ring_kb),
+                    "-s",
+                    str(max(128, int(snaplen))),
+                    "-G",
+                    str(win_sec),
+                    "-W",
+                    "1",
+                    "-w",
+                    str(raw_pcap),
+                ]
+                if probe_kind == "openwrt_edge":
+                    cmd.extend(["-c", "48000"])
+                if bpf_filter.strip():
+                    cmd.extend(_shlex.split(bpf_filter.strip()))
+
+                if stop_requested:
+                    break
+
+                t_start = time.time()
+                popen_kw: Dict[str, Any] = {
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                    "text": True,
+                }
+                if os.name == "posix":
+                    popen_kw["start_new_session"] = True
+                    if probe_kind == "openwrt_edge":
+                        popen_kw["preexec_fn"] = _set_child_oom_300
+                p_cap = subprocess.Popen(cmd, **popen_kw)
+                if os.name == "posix":
+                    active_pgid[0] = p_cap.pid
+                try:
+                    deadline = time.monotonic() + win_sec + 12.0
+                    while p_cap.poll() is None:
+                        if stop_requested or time.monotonic() >= deadline:
+                            if os.name == "posix":
+                                for s_num, w_s in ((_sig.SIGINT, 1.2), (_sig.SIGKILL, 0.8)):
+                                    try:
+                                        os.killpg(p_cap.pid, s_num)
+                                    except OSError:
+                                        break
+                                    t_lim = time.monotonic() + w_s
+                                    while time.monotonic() < t_lim and p_cap.poll() is None:
+                                        time.sleep(0.1)
+                                    if p_cap.poll() is not None:
+                                        break
+                            if p_cap.poll() is None:
+                                p_cap.kill()
+                            break
+                        time.sleep(0.25)
+                    p_out, p_err = p_cap.communicate(timeout=2.0)
+                finally:
+                    active_pgid[0] = None
+
+                if stop_requested:
+                    break
+
+                proc = subprocess.CompletedProcess(cmd, p_cap.returncode, p_out, p_err)
+                if not raw_pcap.exists() or raw_pcap.stat().st_size <= 24:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "probe_window_empty",
+                                "cycle": cycle,
+                                "iface": iface,
+                                "returncode": proc.returncode,
+                                "stderr": (proc.stderr or "").strip()[-240:],
+                            },
+                            ensure_ascii=False,
+                        ),
+                        file=sys.stderr,
+                    )
+                    if once:
+                        return 0 if proc.returncode == 0 else 1
+                    for _ in range(8):
+                        if stop_requested:
+                            break
+                        time.sleep(0.25)
+                    continue
+
+                sketch_meta = convert_pcap_file_to_flowsketch_gz(raw_pcap, output_path=fsk_path)
+                raw_pcap.unlink(missing_ok=True)
+
+                fields: Dict[str, str] = {"device_id": device_id}
+                if local_cidr.strip():
+                    fields["local_cidr"] = local_cidr.strip()
+
+                out_record: Dict[str, Any] = {
+                    "event": "probe_window_completed",
+                    "probe_kind": probe_kind,
+                    "cycle": cycle,
+                    "device_id": device_id,
+                    "iface": iface,
+                    "window_sec": round(time.time() - t_start, 2),
+                    "sketch_meta": sketch_meta,
+                }
+                if mode in ("both", "profile"):
+                    st_p, body_p = client.upload_multipart("/api/v2/traffic/profile-period", file_path=fsk_path, fields=fields)
+                    out_record["profile_http_status"] = st_p
+                    out_record["profile_response"] = body_p
+                if mode in ("both", "pcdn"):
+                    st_c, body_c = client.upload_multipart("/api/v2/traffic/pcdn-scan", file_path=fsk_path, fields=fields)
+                    out_record["pcdn_http_status"] = st_c
+                    out_record["pcdn_response"] = body_c
+
+                print(json.dumps(out_record, indent=2, ensure_ascii=False))
                 if once:
-                    return 0 if proc.returncode == 0 else 1
-                time.sleep(2.0)
-                continue
-
-            sketch_meta = convert_pcap_file_to_flowsketch_gz(raw_pcap, output_path=fsk_path)
-            raw_pcap.unlink(missing_ok=True)
-
-            fields: Dict[str, str] = {"device_id": device_id}
-            if local_cidr.strip():
-                fields["local_cidr"] = local_cidr.strip()
-
-            out_record: Dict[str, Any] = {
-                "event": "probe_window_completed",
-                "probe_kind": probe_kind,
-                "cycle": cycle,
-                "device_id": device_id,
-                "iface": iface,
-                "window_sec": round(time.time() - t_start, 2),
-                "sketch_meta": sketch_meta,
-            }
-            if mode in ("both", "profile"):
-                st_p, body_p = client.upload_multipart("/api/v2/traffic/profile-period", file_path=fsk_path, fields=fields)
-                out_record["profile_http_status"] = st_p
-                out_record["profile_response"] = body_p
-            if mode in ("both", "pcdn"):
-                st_c, body_c = client.upload_multipart("/api/v2/traffic/pcdn-scan", file_path=fsk_path, fields=fields)
-                out_record["pcdn_http_status"] = st_c
-                out_record["pcdn_response"] = body_c
-
-            print(json.dumps(out_record, indent=2, ensure_ascii=False))
-            if once:
-                return 0
+                    return 0
+        return 0
+    finally:
+        _sig.signal(_sig.SIGTERM, prev_term)
+        _sig.signal(_sig.SIGINT, prev_int)
 
 
 def main() -> None:
@@ -610,7 +734,7 @@ def main() -> None:
                 snaplen=args.snaplen,
                 local_cidr=args.local_cidr,
                 mode=args.mode,
-                ring_mb=getattr(args, "ring_mb", 8),
+                ring_mb=getattr(args, "ring_mb", 0),
                 enforce_offload_off=getattr(args, "enforce_offload_off", False),
                 bpf_filter=args.bpf,
                 once=args.once,
@@ -806,7 +930,7 @@ def main() -> None:
                 snaplen=args.snaplen,
                 local_cidr=args.local_cidr,
                 mode=args.mode,
-                ring_mb=8,
+                ring_mb=0,
                 enforce_offload_off=False,
                 bpf_filter=args.bpf,
                 once=args.once,

@@ -10,13 +10,26 @@ PROG="/usr/bin/python3"
 AGENT="/usr/bin/janusflow-openwrt-probe"
 CONF="/etc/janusflow/probe.env"
 
+protect_openwrt_wireless_and_dhcp_oom() {
+    # Shield critical OpenWrt Wi-Fi AP (wpad/hostapd/wpa_supplicant), DHCP/DNS (dnsmasq),
+    # network manager (netifd), and SSH (dropbear) daemons from kernel OOM-killer on 128MB/256MB routers.
+    for comm in wpad hostapd wpa_supplicant dnsmasq netifd dropbear; do
+        for p in $(pidof "$comm" 2>/dev/null); do
+            [ -w "/proc/$p/oom_score_adj" ] && echo -900 > "/proc/$p/oom_score_adj" 2>/dev/null || true
+        done
+    done
+}
+
 start_service() {
     [ -f "$CONF" ] && . "$CONF"
+    protect_openwrt_wireless_and_dhcp_oom
 
     IFACE="${JANUSFLOW_IFACE:-br-lan}"
     DEVICE_ID="${JANUSFLOW_DEVICE_ID:-openwrt-gw-01}"
     LOCAL_CIDR="${JANUSFLOW_LOCAL_CIDR:-10.0.0.0/8}"
     INTERVAL="${JANUSFLOW_INTERVAL:-60}"
+    RING_KB="${JANUSFLOW_RING_KB:-256}"
+    MIN_FREE_RAM_MB="${JANUSFLOW_MIN_FREE_RAM_MB:-16}"
     MODE="${JANUSFLOW_MODE:-both}"
     ENDPOINT="${JANUSFLOW_ENDPOINT:-https://www.atooli.com}"
 
@@ -27,6 +40,8 @@ start_service() {
         --device-id "$DEVICE_ID" \
         --local-cidr "$LOCAL_CIDR" \
         --interval "$INTERVAL" \
+        --ring-kb "$RING_KB" \
+        --min-free-ram-mb "$MIN_FREE_RAM_MB" \
         --mode "$MODE" \
         --include-conntrack
     procd_set_param env \

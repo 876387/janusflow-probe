@@ -133,6 +133,45 @@ class TestJanusFlowProbeOffline(unittest.TestCase):
         )
         self.assertEqual(_json.loads(agent_demo.stdout)["live_demo_pipeline"]["flows_decoded"], 4)
 
+    def test_openwrt_low_ram_guard_and_busybox_orphan_reaper(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "openwrt_probe_agent",
+            str(ROOT_DIR / "probes/openwrt_edge/openwrt_probe_agent.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        # 1. Verify /proc/meminfo parser with and without MemAvailable
+        self.assertAlmostEqual(
+            mod.read_available_ram_mb("MemTotal: 248284 kB\nMemFree: 4096 kB\nMemAvailable: 0 kB\n"),
+            0.0,
+        )
+        self.assertAlmostEqual(
+            mod.read_available_ram_mb("MemTotal: 128000 kB\nMemFree: 8192 kB\nBuffers: 2048 kB\nCached: 6144 kB\n"),
+            16.0,
+        )
+
+        # 2. Verify stale temporary PCAP cleanup preserves live-daemon captures & deletes dead-owner captures
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td) / "work"
+            fake_proc = Path(td) / "proc"
+            work_dir.mkdir()
+            (fake_proc / "4242").mkdir(parents=True)
+            live_pcap = work_dir / "owrt_4242_1.pcap"
+            live_pcap.write_bytes(b"active")
+            stale_pcap = work_dir / "owrt_999999_1.pcap"
+            stale_pcap.write_bytes(b"stale")
+            mod.reap_stale_probe_tcpdumps(work_dir, proc_root=fake_proc)
+            self.assertTrue(live_pcap.exists())
+            self.assertFalse(stale_pcap.exists())
+
+        # 3. Verify bounded process-group teardown kills hung child cleanly within sub-2s procd budget
+        res = mod.run_bounded_tcpdump([sys.executable, "-c", "import time; time.sleep(30)"], timeout_sec=1.2)
+        self.assertNotEqual(res.returncode, 0)
+
     def test_zero_internal_ip_or_secret_leakage(self):
         forbidden_window_hashes = {
             4: frozenset([

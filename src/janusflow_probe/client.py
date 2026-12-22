@@ -31,7 +31,7 @@ DEFAULT_PUBLIC_ENDPOINT = "https://www.atooli.com"
 #   2. DigiCert Global Root G2 — root trust anchor SPKI
 #   3. www.atooli.com current leaf SPKI
 #   4. janusflow.cn & www.janusflow.cn current leaf SPKIs
-#   5. Dedicated edge endpoint leaf SPKI (115.238.66.118:58095)
+#   5. Dedicated fiber edge endpoint leaf SPKI
 #   6. Dedicated edge root CA SPKI
 DEFAULT_PINNED_SPKI_SHA256: tuple[str, ...] = (
     "gxeKFFaZ2HFJIsTdTjEl6nVo3ckTCX+qzRMqb9Xoa1w=",

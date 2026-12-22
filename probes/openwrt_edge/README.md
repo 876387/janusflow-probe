@@ -18,6 +18,9 @@ flowchart LR
 2. **原始载荷不出内网（100x 本地脱敏压缩）**：探针仅截取每包前 `256 Bytes` 头部，并在网关本地通过 **FlowSketch v2 (`2.0-pa`)** 提取五元组、双向包长序列（`seq`，最多 64 包）、首包前 5 包 128B 脱敏握手特征（`pay`）、TLS `SNI/ALPN` 与上下行字节计数。`50 MB` 原始流量在本地压缩为约 `350 KB` 的 `.v2.fsk.jsonl.gz` 后再加密上传。
 3. **自动剥离 PPPoE 与 VLAN 标签**：原生支持 OpenWrt `br-lan` 桥接接口、`eth0.x` 802.1Q VLAN 子接口以及 `pppoe-wan` 拨号接口（自动解封装 `0x8864` PPPoE Session 头）。
 4. **可选 `nf_conntrack` 字节计数器旁路融合**：自动读取 `/proc/net/nf_conntrack` 双向累计字节数，即使大象流长连接在抓包窗口前已建立握手，也能精准识别 PCDN 持续大上行分片节点。
+5. **免 `pkill` 进程组自毁与 Wi-Fi (`hostapd`) / DHCP (`dnsmasq`) OOM 免疫保护**：
+   - 精简版 OpenWrt BusyBox 通常不含 `pkill`，传统抓包脚本在 SSH 断连或服务重启时极易残留孤儿 `tcpdump` 进程耗尽 `128MB/256MB` 内存，进而触发内核 OOM-Killer 误杀 `hostapd`（导致手机/平板/电脑频繁发现 OpenWrt Wi-Fi 热点丢失）与 `dnsmasq`（DHCP 无法分配 IP）。
+   - 本探针采用独立 POSIX 进程组（`os.killpg` `SIGINT -> SIGKILL`）+ 纯 `/proc` `PPid==1` 孤儿进程回收器 + `256 KiB` 有界 `AF_PACKET` 环形缓冲（`--ring-kb 256`）+ 可用内存水位守卫（`--min-free-ram-mb 16`），并在 `procd` 启动时自动为 `hostapd / wpa_supplicant / dnsmasq / netifd` 设置 `oom_score_adj = -900` 免死保护、为抓包子进程设置 `+300` 优先让路策略，确保路由器无线热点信标 7×24h 永不掉线。
 
 ---
 
